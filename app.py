@@ -140,14 +140,9 @@ class App:
         ttk.Combobox(bar,textvariable=self.filter,values=["All",*CONDITIONS],state="readonly",width=15).pack(side="right")
         self.filter.trace_add("write",lambda *a:self.refresh())
         columns=("tag","serial","model","ram","storage","battery","condition","updated")
-        self.tree=ttk.Treeview(self.library,columns=columns,show="headings",selectmode="browse")
         names=("Asset ID","Serial","Model","RAM","Storage","Battery","Condition","Last saved")
         widths=(100,125,170,90,240,125,110,170)
-        for k,n,w in zip(columns,names,widths):
-            self.tree.heading(k,text=n); self.tree.column(k,width=w,minwidth=70,stretch=True)
         wrap=ttk.Frame(self.library); wrap.pack(fill="both",expand=True)
-        # Tree belongs to library; pack before its scrollbars using a grid inside wrap instead.
-        self.tree.destroy()
         self.tree=ttk.Treeview(wrap,columns=columns,show="headings",selectmode="browse")
         for k,n,w in zip(columns,names,widths):
             self.tree.heading(k,text=n); self.tree.column(k,width=w,minwidth=70,stretch=True)
@@ -318,4 +313,24 @@ def main():
     except Exception as e:
         messagebox.showerror("IT Inventory",str(e)+"\n\nExtract the full folder to a writable USB or local drive.")
         root.destroy()
-if __name__=="__main__": main()
+def self_test():
+    import tempfile
+    with tempfile.TemporaryDirectory() as folder:
+        db=Inventory(folder)
+        db.save({"fields":dict.fromkeys(FIELDS,"Unknown")|{"serial":"TEST-0001"},"condition":"Ready","checks":{}})
+        db.export(Path(folder)/"test.xlsx")
+        if len(db.list())!=1 or not (Path(folder)/"test.xlsx").is_file():
+            raise RuntimeError("Packaged database/export test failed")
+    # Instantiate and exercise widgets on Windows CI where desktop creation is supported.
+    root=tk.Tk()
+    try:
+        with tempfile.TemporaryDirectory() as folder:
+            ui=App(root,Inventory(folder))
+            root.update_idletasks()
+            ui.reset()
+    finally:
+        root.destroy()
+
+if __name__=="__main__":
+    if "--self-test" in sys.argv: self_test()
+    else: main()
