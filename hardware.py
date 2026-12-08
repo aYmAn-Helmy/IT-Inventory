@@ -66,7 +66,7 @@ def smart_data(warnings):
              Path(os.environ.get("ProgramFiles",r"C:\Program Files"))/"smartmontools"/"bin"/"smartctl.exe"]
     tool = next((str(p) for p in paths if p.is_file()), None) or shutil.which("smartctl")
     if not tool:
-        warnings.append("smartctl unavailable; Windows storage status only. SSD life may be unknown.")
+        warnings.append("Optional smartctl not found; using Windows storage data. SSD life may be unknown.")
         return []
     def query(args):
         try:
@@ -123,13 +123,19 @@ def summarize(raw, smart, batteries):
     # Prefer physical disks; include unmatched Win32 disks only when physical list is empty.
     disks=[]
     for x in physical or win:
+        raw_bus=val(x.get("BusType") or x.get("InterfaceType"))
+        if raw_bus.upper() in ("USB","7","SD","12") or val(x.get("PNPDeviceID")).upper().startswith("USBSTOR"):
+            continue  # Do not inventory the USB stick used to run this program.
         serial=norm(x.get("SerialNumber"))
         match=next((z for z in smart if serial and norm(z.get("serial_number"))==serial),{})
         media=val(x.get("MediaType"))
         bus=val(x.get("BusType") or x.get("InterfaceType"))
+        bus={"7":"USB","11":"SATA","17":"NVMe","8":"RAID","3":"ATA","10":"SAS"}.get(bus,bus)
+        media={"3":"HDD","4":"SSD","5":"SCM"}.get(media,media)
         if bus.upper()=="NVME": media="SSD"
         if media in ("","Unspecified","0"): media="Unknown"
         status=val(x.get("HealthStatus")) or "Unknown"
+        status={"0":"Healthy","1":"Warning","2":"Unhealthy","5":"Unknown"}.get(status,status)
         smart_pass=match.get("smart_status",{}).get("passed")
         nv=match.get("nvme_smart_health_information_log") or {}
         used=nv.get("percentage_used")
@@ -137,16 +143,20 @@ def summarize(raw, smart, batteries):
         if isinstance(used,(int,float)) and 0<=used<=255:
             life=max(0,100-used)
         rel=next((z for z in arr(raw.get("reliability")) if serial and norm(z.get("SerialNumber"))==serial),{})
+        life_source="NVMe SMART percentage used" if life is not None else None
+        wear=rel.get("Wear")
+        if life is None and media.upper()=="SSD" and isinstance(wear,(int,float)) and 0<wear<=100:
+            life=100-wear; life_source="Windows reported wear"
         warn=nv.get("critical_warning")
         if smart_pass is False or (isinstance(warn,int) and warn!=0): status="SMART WARNING; "+status
         elif smart_pass is True: status="SMART passed; "+status
         disks.append({"model":val(x.get("FriendlyName") or x.get("Model")) or "Unknown",
                       "serial":val(x.get("SerialNumber")), "size":gb(x.get("Size")), "media":media,
-                      "bus":bus,"status":status,"life_pct":life,
+                      "bus":bus,"status":status,"life_pct":life,"life_source":life_source,
                       "wear_reported":rel.get("Wear"),"temperature":(match.get("temperature") or {}).get("current",rel.get("Temperature")),
                       "smart_matched":bool(match)})
     d["storage"]="; ".join(f'{x["model"]} | {x["size"]} | {x["media"]} {x["bus"]}' for x in disks) or "Unknown"
-    d["disk_health"]="; ".join(f'{x["model"]}: {x["status"]}; life '+(f'{x["life_pct"]}%' if x["life_pct"] is not None else "unknown") for x in disks) or "Unknown"
+    d["disk_health"]="; ".join(f'{x["model"]}: {x["status"]}; life '+(f'{x["life_pct"]}% ({x["life_source"]})' if x["life_pct"] is not None else "unknown") for x in disks) or "Unknown"
     if not batteries:
         for x in arr(raw.get("static")):
             instance=x.get("InstanceName")
