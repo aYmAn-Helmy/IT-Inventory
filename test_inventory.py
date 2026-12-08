@@ -1,4 +1,5 @@
 import tempfile, unittest, sqlite3
+from contextlib import closing
 from pathlib import Path
 from openpyxl import load_workbook
 from hardware import summarize,health,valid_serial,CHECKS,FIELDS
@@ -53,7 +54,7 @@ class DatabaseTests(unittest.TestCase):
     def test_backup_export(self):
         self.db.save(self.record())
         p=self.db.backup(); self.assertTrue(p.exists())
-        with sqlite3.connect(p) as c: self.assertEqual(c.execute("select count(*) from assets").fetchone()[0],1)
+        with closing(sqlite3.connect(p)) as c: self.assertEqual(c.execute("select count(*) from assets").fetchone()[0],1)
         x=Path(self.temp.name)/"export.xlsx"; self.db.export(x)
         wb=load_workbook(x)
         try:
