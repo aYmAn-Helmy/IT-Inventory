@@ -11,7 +11,7 @@ class Inventory:
         self.directory=Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)
         self.path=self.directory/"inventory.db"
-        with self.connect() as c:
+        with closing(self.connect()) as c, c:
             c.execute("""CREATE TABLE IF NOT EXISTS assets(
                 id INTEGER PRIMARY KEY AUTOINCREMENT, identity TEXT NOT NULL UNIQUE,
                 asset_tag TEXT NOT NULL COLLATE NOCASE UNIQUE, serial TEXT NOT NULL,
@@ -103,7 +103,7 @@ class Inventory:
         labels=["Asset ID","Serial","Manufacturer","Model","Computer","CPU","RAM","RAM details","Storage","Disk health","Battery health","Battery cycles","GPU","Windows","BIOS"]
         order=["serial","manufacturer","model","computer","cpu","ram","ram_detail","storage","disk_health","battery_health","battery_cycles","gpu","windows","bios"]
         ws.append(labels+["Condition",*CHECKS,"Notes","Scanned","Saved","Warnings"])
-        ds.append(["Asset ID","Model","Serial","Capacity","Media","Bus","Status","Life %","Wear reported","Temperature °C","SMART matched"])
+        ds.append(["Asset ID","Model","Serial","Capacity","Media","Bus","Status","Life %","Life source","Wear reported","Temperature °C","SMART matched"])
         bs.append(["Asset ID","Battery","Design mWh","Full charge mWh","Health %","Cycles"])
         hs.append(["Asset ID","Saved","Condition",*CHECKS,"Notes"])
         def safe(v):
@@ -117,7 +117,7 @@ class Inventory:
             p=json.loads(row["payload"]); f=p["fields"]; tag=row["asset_tag"]
             append(ws,[tag,*[f.get(k) for k in order],p.get("condition"),*[p.get("checks",{}).get(k) for k in CHECKS],p.get("notes"),p.get("scanned_at"),p.get("saved_at"),"\n".join(p.get("warnings",[]))])
             for d in p.get("disks",[]):
-                append(ds,[tag,*[d.get(k) for k in ("model","serial","size","media","bus","status","life_pct","wear_reported","temperature","smart_matched")]])
+                append(ds,[tag,*[d.get(k) for k in ("model","serial","size","media","bus","status","life_pct","life_source","wear_reported","temperature","smart_matched")]])
             for b in p.get("batteries",[]):
                 append(bs,[tag,*[b.get(k) for k in ("name","design","full","health_pct","cycles")]])
             for stamp, h in self.history(row["id"]):
