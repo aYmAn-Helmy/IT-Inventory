@@ -1,7 +1,7 @@
 """SMART interpretation for inventory. All assessments are advisory and read-only."""
 METRICS = [
  ("assessment","Assessment"),("assessment_reasons","Assessment reasons"),
- ("source","Data source"),("smart_pass","SMART passed"),("firmware","Firmware"),
+ ("source","Data source"),("match_method","SMART matching method"),("physical_index","Windows physical disk number"),("smart_serial","SMART serial number"),("smart_pass","SMART passed"),("firmware","Firmware"),
  ("life_pct","Estimated endurance remaining (%)"),("life_source","Endurance source"),
  ("temperature","Temperature (C)"),("power_on_hours","Power-on hours"),
  ("power_cycles","Power cycles"),("host_written_tb","Host writes (decimal TB)"),
@@ -76,7 +76,7 @@ def enrich(d, smart, rel):
     d["smart_attributes"]=[{"id":a.get("id"),"name":a.get("name"),"value":a.get("value"),"worst":a.get("worst"),
                            "threshold":a.get("thresh"),"raw":(a.get("raw") or {}).get("string"),"when_failed":a.get("when_failed")} for a in attrs]
     evidence = bool(nv or attrs or d["smart_pass"] is not None or d["power_on_hours"] is not None)
-    d["source"]="SMART + Windows" if evidence and smart else "Windows storage data"
+    d["source"]=smart.get("_source","SMART + Windows") if evidence and smart else "Windows storage data"
     reasons=[]; rank=0
     def flag(level,message):
         nonlocal rank

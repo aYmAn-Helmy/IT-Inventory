@@ -4,6 +4,7 @@ from pathlib import Path
 from datetime import datetime
 import xml.etree.ElementTree as ET
 from disk_health import enrich
+from nvme_native import read_health
 
 ROOT = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
 ASSETS = Path(getattr(sys, "_MEIPASS", ROOT))
@@ -52,7 +53,8 @@ Read-Data 'cpu' { Get-CimInstance Win32_Processor | Select-Object Name }
 Read-Data 'ram' { Get-CimInstance Win32_PhysicalMemory | Select-Object Capacity,ConfiguredClockSpeed,Speed,SMBIOSMemoryType }
 Read-Data 'gpu' { Get-CimInstance Win32_VideoController | Select-Object Name }
 Read-Data 'os' { Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,BuildNumber }
-Read-Data 'disks' { Get-CimInstance Win32_DiskDrive | Select-Object Model,SerialNumber,Size,InterfaceType,PNPDeviceID }
+Read-Data 'disks' { Get-CimInstance Win32_DiskDrive | Select-Object Model,SerialNumber,Size,InterfaceType,PNPDeviceID,Index,FirmwareRevision }
+Read-Data 'disk_numbers' { Get-Disk | Select-Object Number,FriendlyName,SerialNumber,Size,BusType }
 Read-Data 'physical' { Get-PhysicalDisk | Select-Object FriendlyName,SerialNumber,Size,MediaType,BusType,HealthStatus,OperationalStatus }
 Read-Data 'reliability' { foreach($p in Get-PhysicalDisk) { try { $c=$p | Get-StorageReliabilityCounter; [pscustomobject]@{SerialNumber=$p.SerialNumber; Temperature=$c.Temperature; Wear=$c.Wear; ReadErrorsTotal=$c.ReadErrorsTotal; WriteErrorsTotal=$c.WriteErrorsTotal; ReadErrorsUncorrected=$c.ReadErrorsUncorrected; WriteErrorsUncorrected=$c.WriteErrorsUncorrected; PowerOnHours=$c.PowerOnHours} } catch {} } }
 Read-Data 'battery' { Get-CimInstance Win32_Battery | Select-Object Name,EstimatedChargeRemaining }
@@ -62,27 +64,109 @@ Read-Data 'cycles' { Get-CimInstance -Namespace root/wmi -ClassName BatteryCycle
 $r['warnings']=@($warnings.ToArray())
 $r | ConvertTo-Json -Depth 7 -Compress
 """
-def smart_data(warnings):
-    paths = [ROOT/"Tools"/"smartctl.exe", ASSETS/"Tools"/"smartctl.exe",
-             Path(os.environ.get("ProgramFiles",r"C:\Program Files"))/"smartmontools"/"bin"/"smartctl.exe"]
-    tool = next((str(p) for p in paths if p.is_file()), None) or shutil.which("smartctl")
-    if not tool:
-        warnings.append("Optional smartctl not found; using Windows storage data. SSD life may be unknown.")
-        return []
+def internal_disk(x):
+    return val(x.get("BusType") or x.get("InterfaceType")).upper() not in ("USB","7","SD","12","MMC","13") and not val(x.get("PNPDeviceID")).upper().startswith("USBSTOR")
+def disk_model(x):
+    return re.sub(r"[^A-Z0-9]","",val(x.get("FriendlyName") or x.get("Model") or x.get("model_name")).upper())
+def disk_size(x):
+    v=x.get("Size") if "Size" in x else (x.get("user_capacity") or {}).get("bytes")
+    try: return int(v)
+    except (ValueError,TypeError): return None
+def model_capacity(a,b):
+    sa,sb=disk_size(a),disk_size(b)
+    return bool(disk_model(a) and disk_model(a)==disk_model(b) and sa and sb and abs(sa-sb)<=max(sa,sb)*0.001)
+def serial_key(x):
+    return norm(x).rstrip(".")
+def physical_index(x, raw, inventory):
+    # Get-Disk Number and Win32_DiskDrive Index refer to PhysicalDriveN.
+    # Never interpret Get-PhysicalDisk DeviceId as the Windows disk number.
+    for key,field in (("disk_numbers","Number"),("disks","Index")):
+        rows=arr(raw.get(key))
+        serial=serial_key(x.get("SerialNumber"))
+        same=[r for r in rows if valid_serial(serial) and serial_key(r.get("SerialNumber"))==serial and internal_disk(r)]
+        if len(same)==1 and isinstance(same[0].get(field),int): return same[0][field]
+        candidates=[r for r in rows if model_capacity(x,r)]
+        if len(candidates)==1 and internal_disk(candidates[0]) and sum(model_capacity(x,r) for r in inventory)==1 and isinstance(candidates[0].get(field),int):
+            return candidates[0][field]
+    return x.get("Index") if isinstance(x.get("Index"),int) else None
+def match_smart(x, raw, inventory, smart):
+    index=physical_index(x,raw,inventory)
+    serial=serial_key(x.get("SerialNumber"))
+    direct=[z for z in smart if index is not None and z.get("_physical_index")==index]
+    if len(direct)==1: return direct[0],"PhysicalDrive number (Windows mapping)"
+    if len(direct)>1: return {},"Ambiguous physical drive"
+    matches=[z for z in smart if valid_serial(serial) and serial_key(z.get("serial_number"))==serial]
+    if len(matches)==1: return matches[0],"Serial number"
+    if len(matches)>1: return {},"Ambiguous SMART serial"
+    matches=[z for z in smart if model_capacity(x,z)]
+    if len(matches)==1 and sum(model_capacity(x,r) for r in inventory)==1:
+        return matches[0],"Unique exact model + byte capacity"
+    return {},"No verified SMART match"
+def smart_data(warnings, raw=None):
+    raw=raw or {}
+    inventory=arr(raw.get("physical")) or arr(raw.get("disks"))
+    paths=[ROOT/"Tools"/"smartctl.exe",ASSETS/"Tools"/"smartctl.exe",
+           Path(os.environ.get("ProgramFiles",r"C:\Program Files"))/"smartmontools"/"bin"/"smartctl.exe"]
+    tool=next((str(p) for p in paths if p.is_file()),None) or shutil.which("smartctl")
+    try: elevated=bool(__import__("ctypes").windll.shell32.IsUserAnAdmin())
+    except Exception: elevated=False
+    warnings.append("SMART process administrator: "+("Yes" if elevated else "No"))
+    out=[]
     def query(args):
         try:
-            p = run([tool, *args, "-j"], 20)
-            return json.loads(p.stdout.decode("utf-8", errors="replace"))
-        except (OSError, ValueError, subprocess.TimeoutExpired): return {}
-    devices = arr(query(["--scan-open"]).get("devices"))
-    out = []
-    for d in devices[:32]:
-        if not d.get("name"): continue
-        args = ["-x", d["name"]]
-        if d.get("type"): args.extend(["-d", d["type"]])
-        data = query(args)
-        if data.get("serial_number"): out.append(data)
-    if not out: warnings.append("SMART access unavailable; try Run as administrator if permitted.")
+            p=run([tool,"-j",*args],20)
+            data=json.loads(p.stdout.decode("utf-8-sig",errors="replace"))
+            if not isinstance(data,dict): return {}
+            return data
+        except (OSError,ValueError,subprocess.TimeoutExpired) as e:
+            warnings.append("smartctl "+" ".join(args)+": "+str(e))
+            return {}
+    def has_data(z):
+        return bool(z.get("nvme_smart_health_information_log") or z.get("ata_smart_attributes") or isinstance((z.get("smart_status") or {}).get("passed"),bool))
+    def read_device(name,typ=None):
+        args=["-x"]
+        if typ: args+=["-d",typ]
+        z=query(args+[name])
+        if not has_data(z):
+            messages=[str(m.get("string","")) for m in (z.get("smartctl") or {}).get("messages",[]) if isinstance(m,dict)]
+            warnings.append("SMART "+name+" "+str(typ or "auto")+": "+("; ".join(messages)[:500] or "No health log returned"))
+        return z
+    if tool:
+        warnings.append("SMART engine: "+str(tool))
+        devices=arr(query(["--scan-open"]).get("devices"))
+        for d in devices[:32]:
+            name=d.get("name")
+            if not name: continue
+            z=read_device(name,d.get("type"))
+            if has_data(z):
+                # /dev/pdN and /dev/sdX are documented PhysicalDrive aliases on Windows.
+                m=re.fullmatch(r"/dev/pd(\d+)",name)
+                sd=re.fullmatch(r"/dev/sd([a-z])",name)
+                if m: z["_physical_index"]=int(m.group(1))
+                elif sd: z["_physical_index"]=ord(sd.group(1))-97
+                out.append(z)
+    else: warnings.append("smartctl not found; native NVMe fallback available.")
+    for x in inventory[:32]:
+        if not internal_disk(x): continue
+        idx=physical_index(x,raw,inventory)
+        if idx is None:
+            warnings.append("No verified PhysicalDrive number for "+val(x.get("FriendlyName") or x.get("Model"))); continue
+        nvme=val(x.get("BusType")).upper() in ("NVME","17") or "NVME" in val(x.get("Model")).upper()
+        existing,method=match_smart(x,raw,inventory,out)
+        if existing and (not nvme or existing.get("nvme_smart_health_information_log")): continue
+        z={}
+        if tool:
+            z=read_device("/dev/pd"+str(idx),"nvme" if nvme else None)
+            if not has_data(z) and nvme: z=read_device("/dev/pd"+str(idx))
+        if nvme and not z.get("nvme_smart_health_information_log"):
+            try: z=read_health(idx)
+            except (OSError,ValueError) as e: warnings.append("Native NVMe PhysicalDrive"+str(idx)+": "+str(e))
+        if has_data(z):
+            z["_physical_index"]=idx
+            # Replace only the previously identified candidate; never merge another disk's values.
+            out=[q for q in out if q is not existing and q.get("_physical_index")!=idx]
+            out.append(z)
+    if not out: warnings.append("No SMART health data returned. Try Run as administrator; driver may block access.")
     return out
 def battery_report(warnings):
     try:
@@ -128,8 +212,7 @@ def summarize(raw, smart, batteries):
         if raw_bus.upper() in ("USB","7","SD","12") or val(x.get("PNPDeviceID")).upper().startswith("USBSTOR"):
             continue  # Do not inventory the USB stick used to run this program.
         serial=norm(x.get("SerialNumber"))
-        matches=[z for z in smart if valid_serial(serial) and norm(z.get("serial_number"))==serial]
-        match=matches[0] if len(matches)==1 else {}
+        match,match_method=match_smart(x,raw,physical or win,smart)
         media=val(x.get("MediaType"))
         bus=val(x.get("BusType") or x.get("InterfaceType"))
         bus={"7":"USB","11":"SATA","17":"NVMe","8":"RAID","3":"ATA","10":"SAS"}.get(bus,bus)
@@ -159,7 +242,7 @@ def summarize(raw, smart, batteries):
                       "serial":val(x.get("SerialNumber")), "size":gb(x.get("Size")), "media":media,
                       "bus":bus,"status":status,"life_pct":life,"life_source":life_source,
                       "wear_reported":rel.get("Wear"),"temperature":(match.get("temperature") or {}).get("current",rel.get("Temperature")),
-                      "smart_matched":bool(match)},match,rel))
+                      "smart_matched":bool(match),"match_method":match_method,"physical_index":physical_index(x,raw,physical or win),"smart_serial":match.get("serial_number")},match,rel))
     d["storage"]="; ".join(f'{x["model"]} | {x["size"]} | {x["media"]} {x["bus"]}' for x in disks) or "Unknown"
     d["disk_health"]="; ".join(f'{x["model"]}: {x["assessment"]} | {x["status"]}; endurance '+(f'{x["life_pct"]}% ({x["life_source"]})' if x["life_pct"] is not None else "unknown") for x in disks) or "Unknown"
     if not batteries:
@@ -179,9 +262,11 @@ def scan():
     if p.returncode: raise RuntimeError(p.stderr.decode("utf-8",errors="replace")[:1000] or "PowerShell failed")
     raw=json.loads(p.stdout.decode("utf-8-sig"))
     warnings=list(raw.get("warnings") or [])
-    smart=smart_data(warnings)
+    smart=smart_data(warnings,raw)
     batteries=battery_report(warnings)
     fields, disks, batteries=summarize(raw,smart,batteries)
+    for disk in disks:
+        if not disk.get("smart_matched"): warnings.append("SMART unmatched: "+disk["model"]+"; "+disk["match_method"])
     if not valid_serial(fields["serial"]): warnings.append("BIOS serial missing or invalid. Enter chassis serial or unique asset tag.")
     return {"fields":fields,"disks":disks,"batteries":batteries,"warnings":warnings,
             "checks":{k:"Not tested" for k in CHECKS},"notes":"","condition":"Not assessed",

@@ -93,4 +93,27 @@ class AdvancedDiskTests(unittest.TestCase):
             try: self.assertEqual(wb["Advanced Disk Health"]["B2"].value,"old")
             finally: wb.close()
 
+class MatchingTests(unittest.TestCase):
+    def test_nvme_different_serial_physical_index(self):
+        raw={"physical":[{"FriendlyName":"WD PC SN5000S","SerialNumber":"001B_448B_4F10_59FA.","Size":512000000000,"BusType":17}],
+             "disk_numbers":[{"FriendlyName":"WD PC SN5000S","SerialNumber":"WD123","Size":512000000000,"Number":0,"BusType":17}]}
+        smart=[{"_physical_index":0,"serial_number":"WD123","smart_status":{"passed":True},"nvme_smart_health_information_log":{"percentage_used":2,"critical_warning":0}}]
+        d=summarize(raw,smart,[])[1][0]
+        self.assertEqual(d["life_pct"],98)
+        self.assertEqual(d["physical_index"],0)
+    def test_duplicate_model_rejected(self):
+        x={"FriendlyName":"WD","SerialNumber":"A1","Size":512000000000,"BusType":17}
+        raw={"physical":[x,dict(x,SerialNumber="A2")]}
+        smart=[{"model_name":"WD","user_capacity":{"bytes":512000000000},"serial_number":"OTHER","smart_status":{"passed":True}}]
+        self.assertTrue(all(not d["smart_matched"] for d in summarize(raw,smart,[])[1]))
+    def test_native_log(self):
+        from nvme_native import parse_health_log
+        log=bytearray(512); log[1:3]=(322).to_bytes(2,"little"); log[3]=100; log[4]=10; log[5]=2
+        log[128:144]=(140).to_bytes(16,"little")
+        result=parse_health_log(log)
+        self.assertEqual(result["temperature"],49)
+        self.assertEqual(result["percentage_used"],2)
+        self.assertEqual(result["power_on_hours"],140)
+        with self.assertRaises(ValueError): parse_health_log(bytes(512))
+
 if __name__=="__main__": unittest.main()
