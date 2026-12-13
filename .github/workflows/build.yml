@@ -26,12 +26,47 @@ jobs:
         run: |
           $p = Start-Process -FilePath .\dist\IT-Inventory\IT-Inventory.exe -ArgumentList '--self-test' -PassThru -Wait
           if ($p.ExitCode -ne 0) { throw "Packaged smoke test failed: $($p.ExitCode)" }
+      - name: Bundle verified smartmontools 7.5
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $base = 'https://downloads.sourceforge.net/project/smartmontools/smartmontools/7.5'
+          $github = 'https://github.com/smartmontools/smartmontools/releases/download/RELEASE_7_5'
+          function Fetch-Verified($name, $hash, $dest) {
+            foreach ($url in @("$github/$name", "$base/$name")) {
+              try {
+                & curl.exe --fail --location --retry 2 --connect-timeout 15 --max-time 90 --output $dest $url
+                if ($LASTEXITCODE -eq 0 -and (Get-FileHash $dest -Algorithm SHA256).Hash -eq $hash) { return }
+              } catch { Write-Warning $_ }
+            }
+            throw "Failed verified download: $name"
+          }
+          $tools = Join-Path $PWD 'dist\IT-Inventory\Tools'
+          New-Item -ItemType Directory -Force $tools | Out-Null
+          $setup = Join-Path $env:RUNNER_TEMP 'smartmontools-7.5.win32-setup.exe'
+          Fetch-Verified 'smartmontools-7.5.win32-setup.exe' '896337fcc253220614cf8cdbd5cf2321c5aa326a37a04160a672a281e6104c70' $setup
+          $extract = Join-Path $env:RUNNER_TEMP 'smartmontools-extracted'
+          & 'C:\Program Files\7-Zip\7z.exe' x $setup "-o$extract" -y
+          if ($LASTEXITCODE -ne 0) { throw 'smartmontools extraction failed' }
+          $smart = Get-ChildItem $extract -Recurse -File -Filter smartctl.exe | Select-Object -First 1
+          if (-not $smart) { throw 'smartctl.exe not found' }
+          Copy-Item (Join-Path $smart.Directory.FullName '*') $tools -Recurse -Force
+          & (Join-Path $tools 'smartctl.exe') --version
+          if ($LASTEXITCODE -ne 0) { throw 'Bundled smartctl failed to run' }
+          Fetch-Verified 'smartmontools-7.5.tar.gz' '690b83ca331378da9ea0d9d61008c4b22dde391387b9bbad7f29387f2595f76e' (Join-Path $tools 'smartmontools-7.5.tar.gz')
+          $source = Join-Path $env:RUNNER_TEMP 'smartmontools-source'
+          New-Item -ItemType Directory -Force $source | Out-Null
+          tar -xzf (Join-Path $tools 'smartmontools-7.5.tar.gz') -C $source
+          if ($LASTEXITCODE -ne 0) { throw 'Source unpack failed' }
+          $license = Get-ChildItem $source -Recurse -File -Filter COPYING | Select-Object -First 1
+          if (-not $license) { throw 'License missing' }
+          Copy-Item $license.FullName (Join-Path $tools 'COPYING-smartmontools.txt')
       - name: Prepare portable folder
         shell: pwsh
         run: |
           Copy-Item README.md dist\IT-Inventory\README.md
           New-Item -ItemType Directory -Force dist\IT-Inventory\Tools | Out-Null
-          Set-Content dist\IT-Inventory\Tools\README.txt 'Optional: extract the official smartmontools Windows package and copy its bin files here. See README.md.'
+          Set-Content dist\IT-Inventory\Tools\README.txt 'Bundled smartmontools 7.5, GPL-2.0. Corresponding upstream source archive and license are included. See README.md.'
       - uses: actions/upload-artifact@v4
         with:
           name: IT-Inventory-Windows-x64

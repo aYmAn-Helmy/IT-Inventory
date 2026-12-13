@@ -3,6 +3,7 @@ import json, os, re, shutil, subprocess, sys, tempfile
 from pathlib import Path
 from datetime import datetime
 import xml.etree.ElementTree as ET
+from disk_health import enrich
 
 ROOT = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
 ASSETS = Path(getattr(sys, "_MEIPASS", ROOT))
@@ -53,7 +54,7 @@ Read-Data 'gpu' { Get-CimInstance Win32_VideoController | Select-Object Name }
 Read-Data 'os' { Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,BuildNumber }
 Read-Data 'disks' { Get-CimInstance Win32_DiskDrive | Select-Object Model,SerialNumber,Size,InterfaceType,PNPDeviceID }
 Read-Data 'physical' { Get-PhysicalDisk | Select-Object FriendlyName,SerialNumber,Size,MediaType,BusType,HealthStatus,OperationalStatus }
-Read-Data 'reliability' { foreach($p in Get-PhysicalDisk) { try { $c=$p | Get-StorageReliabilityCounter; [pscustomobject]@{SerialNumber=$p.SerialNumber; Temperature=$c.Temperature; Wear=$c.Wear; ReadErrorsTotal=$c.ReadErrorsTotal; WriteErrorsTotal=$c.WriteErrorsTotal} } catch {} } }
+Read-Data 'reliability' { foreach($p in Get-PhysicalDisk) { try { $c=$p | Get-StorageReliabilityCounter; [pscustomobject]@{SerialNumber=$p.SerialNumber; Temperature=$c.Temperature; Wear=$c.Wear; ReadErrorsTotal=$c.ReadErrorsTotal; WriteErrorsTotal=$c.WriteErrorsTotal; ReadErrorsUncorrected=$c.ReadErrorsUncorrected; WriteErrorsUncorrected=$c.WriteErrorsUncorrected; PowerOnHours=$c.PowerOnHours} } catch {} } }
 Read-Data 'battery' { Get-CimInstance Win32_Battery | Select-Object Name,EstimatedChargeRemaining }
 Read-Data 'static' { Get-CimInstance -Namespace root/wmi -ClassName BatteryStaticData | Where-Object Active | Select-Object InstanceName,DesignedCapacity,DeviceName,SerialNumber }
 Read-Data 'full' { Get-CimInstance -Namespace root/wmi -ClassName BatteryFullChargedCapacity | Where-Object Active | Select-Object InstanceName,FullChargedCapacity }
@@ -77,10 +78,10 @@ def smart_data(warnings):
     out = []
     for d in devices[:32]:
         if not d.get("name"): continue
-        args = ["-a", d["name"]]
+        args = ["-x", d["name"]]
         if d.get("type"): args.extend(["-d", d["type"]])
         data = query(args)
-        if data: out.append(data)
+        if data.get("serial_number"): out.append(data)
     if not out: warnings.append("SMART access unavailable; try Run as administrator if permitted.")
     return out
 def battery_report(warnings):
@@ -127,7 +128,8 @@ def summarize(raw, smart, batteries):
         if raw_bus.upper() in ("USB","7","SD","12") or val(x.get("PNPDeviceID")).upper().startswith("USBSTOR"):
             continue  # Do not inventory the USB stick used to run this program.
         serial=norm(x.get("SerialNumber"))
-        match=next((z for z in smart if serial and norm(z.get("serial_number"))==serial),{})
+        matches=[z for z in smart if valid_serial(serial) and norm(z.get("serial_number"))==serial]
+        match=matches[0] if len(matches)==1 else {}
         media=val(x.get("MediaType"))
         bus=val(x.get("BusType") or x.get("InterfaceType"))
         bus={"7":"USB","11":"SATA","17":"NVMe","8":"RAID","3":"ATA","10":"SAS"}.get(bus,bus)
@@ -150,13 +152,16 @@ def summarize(raw, smart, batteries):
         warn=nv.get("critical_warning")
         if smart_pass is False or (isinstance(warn,int) and warn!=0): status="SMART WARNING; "+status
         elif smart_pass is True: status="SMART passed; "+status
-        disks.append({"model":val(x.get("FriendlyName") or x.get("Model")) or "Unknown",
+        if match.get("nvme_smart_health_information_log"): media="SSD"
+        elif match.get("rotation_rate")==0: media="SSD"
+        elif isinstance(match.get("rotation_rate"),int) and match["rotation_rate"]>0: media="HDD"
+        disks.append(enrich({"model":val(x.get("FriendlyName") or x.get("Model")) or "Unknown",
                       "serial":val(x.get("SerialNumber")), "size":gb(x.get("Size")), "media":media,
                       "bus":bus,"status":status,"life_pct":life,"life_source":life_source,
                       "wear_reported":rel.get("Wear"),"temperature":(match.get("temperature") or {}).get("current",rel.get("Temperature")),
-                      "smart_matched":bool(match)})
+                      "smart_matched":bool(match)},match,rel))
     d["storage"]="; ".join(f'{x["model"]} | {x["size"]} | {x["media"]} {x["bus"]}' for x in disks) or "Unknown"
-    d["disk_health"]="; ".join(f'{x["model"]}: {x["status"]}; life '+(f'{x["life_pct"]}% ({x["life_source"]})' if x["life_pct"] is not None else "unknown") for x in disks) or "Unknown"
+    d["disk_health"]="; ".join(f'{x["model"]}: {x["assessment"]} | {x["status"]}; endurance '+(f'{x["life_pct"]}% ({x["life_source"]})' if x["life_pct"] is not None else "unknown") for x in disks) or "Unknown"
     if not batteries:
         for x in arr(raw.get("static")):
             instance=x.get("InstanceName")

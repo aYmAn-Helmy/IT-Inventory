@@ -58,10 +58,39 @@ class DatabaseTests(unittest.TestCase):
         x=Path(self.temp.name)/"export.xlsx"; self.db.export(x)
         wb=load_workbook(x)
         try:
-            self.assertEqual(wb.sheetnames,["Inventory","Disks","Batteries","Inspection History"])
+            self.assertEqual(wb.sheetnames,["Inventory","Disks","Batteries","Inspection History","Advanced Disk Health","ATA SMART Attributes"])
             ws=wb["Inventory"]
             col=[c.value for c in ws[1]].index("Notes")+1
             self.assertEqual(ws.cell(2,col).data_type,"s")
             self.assertEqual(ws.cell(2,col).value,"'=1+1")
         finally: wb.close()
+class AdvancedDiskTests(unittest.TestCase):
+    def test_nvme_details(self):
+        raw={"physical":[{"FriendlyName":"NVMe","SerialNumber":"A1","BusType":17,"MediaType":4,"HealthStatus":0}]}
+        smart=[{"serial_number":"A1","smart_status":{"passed":True},"nvme_smart_health_information_log":{"percentage_used":3,"critical_warning":0,"data_units_written":2000000,"media_errors":0,"power_on_hours":100}}]
+        _,d,_=summarize(raw,smart,[])
+        self.assertEqual(d[0]["assessment"],"GOOD")
+        self.assertEqual(d[0]["life_pct"],97)
+        self.assertEqual(d[0]["host_written_tb"],1.024)
+        self.assertEqual(d[0]["power_on_hours"],100)
+        smart[0]["nvme_smart_health_information_log"]["media_errors"]=1
+        self.assertEqual(summarize(raw,smart,[])[1][0]["assessment"],"POOR")
+        self.assertEqual(summarize(raw,[],[])[1][0]["assessment"],"UNKNOWN")
+    def test_ata(self):
+        raw={"physical":[{"FriendlyName":"SATA SSD","SerialNumber":"S1","BusType":11,"MediaType":4,"HealthStatus":0}]}
+        smart=[{"serial_number":"S1","smart_status":{"passed":True},"ata_smart_attributes":{"table":[{"id":231,"name":"SSD_Life_Left","value":92,"raw":{"value":8}},{"id":197,"name":"Current_Pending_Sector","raw":{"value":2}}]}}]
+        d=summarize(raw,smart,[])[1][0]
+        self.assertEqual(d["life_pct"],92)
+        self.assertEqual(d["pending"],2)
+        self.assertEqual(d["assessment"],"POOR")
+        self.assertIsNone(d["host_written_tb"])
+    def test_old_payload_export(self):
+        with tempfile.TemporaryDirectory() as folder:
+            db=Inventory(folder)
+            db.save({"fields":dict.fromkeys(FIELDS,"Unknown")|{"serial":"LEGACY-1"},"condition":"Ready","disks":[{"model":"old","size":"512 GB"}]})
+            path=Path(folder)/"legacy.xlsx"; db.export(path)
+            wb=load_workbook(path)
+            try: self.assertEqual(wb["Advanced Disk Health"]["B2"].value,"old")
+            finally: wb.close()
+
 if __name__=="__main__": unittest.main()

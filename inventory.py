@@ -4,6 +4,7 @@ from datetime import datetime
 from pathlib import Path
 from contextlib import closing
 from hardware import FIELDS, CHECKS, STATES, norm, valid_serial
+from disk_health import METRICS, format_metric
 
 CONDITIONS=["Not assessed","Ready","Needs repair","Faulty"]
 class Inventory:
@@ -100,6 +101,10 @@ class Inventory:
         ds=wb.create_sheet("Disks")
         bs=wb.create_sheet("Batteries")
         hs=wb.create_sheet("Inspection History")
+        adv=wb.create_sheet("Advanced Disk Health")
+        attrs=wb.create_sheet("ATA SMART Attributes")
+        adv.append(["Asset ID","Disk model","Disk serial","Capacity",*[label for _,label in METRICS]])
+        attrs.append(["Asset ID","Disk model","Disk serial","ID","Name","Value","Worst","Threshold","Raw","When failed"])
         labels=["Asset ID","Serial","Manufacturer","Model","Computer","CPU","RAM","RAM details","Storage","Disk health","Battery health","Battery cycles","GPU","Windows","BIOS"]
         order=["serial","manufacturer","model","computer","cpu","ram","ram_detail","storage","disk_health","battery_health","battery_cycles","gpu","windows","bios"]
         ws.append(labels+["Condition",*CHECKS,"Notes","Scanned","Saved","Warnings"])
@@ -118,6 +123,9 @@ class Inventory:
             append(ws,[tag,*[f.get(k) for k in order],p.get("condition"),*[p.get("checks",{}).get(k) for k in CHECKS],p.get("notes"),p.get("scanned_at"),p.get("saved_at"),"\n".join(p.get("warnings",[]))])
             for d in p.get("disks",[]):
                 append(ds,[tag,*[d.get(k) for k in ("model","serial","size","media","bus","status","life_pct","life_source","wear_reported","temperature","smart_matched")]])
+                append(adv,[tag,d.get("model"),d.get("serial"),d.get("size"),*[format_metric(d.get(k)) if isinstance(d.get(k),(list,bool)) else d.get(k) for k,_ in METRICS]])
+                for attr in d.get("smart_attributes",[]):
+                    append(attrs,[tag,d.get("model"),d.get("serial"),*[attr.get(k) for k in ("id","name","value","worst","threshold","raw","when_failed")]])
             for b in p.get("batteries",[]):
                 append(bs,[tag,*[b.get(k) for k in ("name","design","full","health_pct","cycles")]])
             for stamp, h in self.history(row["id"]):

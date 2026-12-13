@@ -6,6 +6,7 @@ import tkinter as tk
 from tkinter import ttk, messagebox, filedialog
 from hardware import ROOT, FIELDS, CHECKS, STATES, scan
 from inventory import Inventory, CONDITIONS
+from disk_health import METRICS, format_metric
 
 LABELS=dict(zip(FIELDS,["Manufacturer","Model","Serial number","Computer name","Processor",
     "Installed RAM","RAM details","Physical disks","Disk health / SSD life","Battery health",
@@ -76,6 +77,7 @@ class App:
         self.scan_btn=ttk.Button(actions,text="Start Scan",style="Accent.TButton",command=self.start_scan); self.scan_btn.pack(side="left",padx=4)
         self.save_btn=ttk.Button(actions,text="Save & Next",style="Accent.TButton",command=self.save); self.save_btn.pack(side="left",padx=4)
         ttk.Button(actions,text="Clear / New",command=self.new).pack(side="left",padx=4)
+        ttk.Button(actions,text="Disk Health",command=self.show_disks).pack(side="left",padx=4)
         ttk.Button(actions,text="Scan details",command=self.show_details).pack(side="left",padx=4)
         self.progress=ttk.Progressbar(actions,mode="indeterminate",length=125)
         self.progress.pack(side="right",padx=8)
@@ -254,6 +256,31 @@ class App:
         y=ttk.Scrollbar(w,command=text.yview); text.configure(yscrollcommand=y.set)
         y.pack(side="right",fill="y"); text.pack(fill="both",expand=True,padx=8,pady=8)
         text.insert("1.0",content); text.configure(state="disabled")
+    def show_disks(self):
+        disks=self.record().get("disks",[])
+        if not disks:
+            messagebox.showinfo("Disk Health","Run Start Scan or open a saved inspection with disk data."); return
+        w=tk.Toplevel(self.root); w.title("Advanced Disk Diagnostics"); w.geometry("950x690"); w.configure(bg=BG)
+        ttk.Label(w,text="ADVANCED DISK DIAGNOSTICS",style="Section.TLabel",padding=12).pack(anchor="w")
+        ttk.Label(w,text="Read-only SMART assessment • Endurance is not overall health • Unknown means unavailable",style="Muted.TLabel",padding=(12,0,12,8),wraplength=890).pack(anchor="w")
+        tabs=ttk.Notebook(w); tabs.pack(fill="both",expand=True,padx=12,pady=(0,12))
+        for i,d in enumerate(disks):
+            page=ttk.Frame(tabs); tabs.add(page,text=f'Disk {i+1} | {d.get("size","Unknown")}')
+            scroll=Scroll(page); scroll.pack(fill="both",expand=True)
+            p=scroll.inner; p.columnconfigure(1,weight=1)
+            ttk.Label(p,text=d.get("model","Unknown"),style="Title.TLabel",wraplength=800).grid(row=0,column=0,columnspan=2,sticky="w")
+            state=d.get("assessment","UNKNOWN")
+            colors={"GOOD":"#4ade80","CAUTION":"#facc15","POOR":"#fb923c","CRITICAL":"#f87171","UNKNOWN":MUTED}
+            ttk.Label(p,text=state,foreground=colors.get(state,MUTED),font=("Segoe UI",19,"bold")).grid(row=1,column=0,sticky="w",pady=8)
+            life=d.get("life_pct")
+            ttk.Label(p,text=f"SSD endurance remaining: {life}%" if life is not None else "SSD endurance: Unknown / not applicable",style="Section.TLabel").grid(row=1,column=1,sticky="w")
+            rows=[("Serial",d.get("serial")),("Capacity",d.get("size")),("Media / bus",str(d.get("media","Unknown"))+" / "+str(d.get("bus","Unknown"))),("Reported status",d.get("status"))]
+            rows.extend((label,d.get(key)) for key,label in METRICS if key not in {"assessment","life_pct"})
+            for j,(label,v) in enumerate(rows,2):
+                ttk.Label(p,text=label,style="Muted.TLabel").grid(row=j,column=0,sticky="nw",padx=(0,20),pady=3)
+                ttk.Label(p,text=format_metric(v),wraplength=560).grid(row=j,column=1,sticky="w",pady=3)
+            j=len(rows)+2
+            ttk.Button(p,text="Raw ATA SMART attributes",command=lambda d=d:self.text_window("ATA SMART attributes",json.dumps(d.get("smart_attributes",[]),ensure_ascii=False,indent=2))).grid(row=j,column=0,columnspan=2,sticky="w",pady=12)
     def show_details(self):
         p=self.record()
         self.text_window("Hardware details",json.dumps({k:p.get(k) for k in ("scanned_at","fields","disks","batteries","warnings")},ensure_ascii=False,indent=2))
